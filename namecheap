@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""namecheap: a careful command line client for Namecheap DNS.
+
+Namecheap's setHosts call replaces EVERY record of a domain, so one careless
+call can wipe your mail and every subdomain. Each change here reads all the
+records, saves a backup, writes the full list plus your one change, reads the
+records back, and restores the backup if anything differs.
+
+Config: NAMECHEAP_API_KEY and NAMECHEAP_USERNAME, from the environment or from
+an env file ($NAMECHEAP_ENV, default ~/.config/namecheap/namecheap.env).
+The key is never printed.
+
+Usage:
+  namecheap domains
+  namecheap ns <domain>
+  namecheap hosts <domain>
+  namecheap backup <domain>
+  namecheap dryrun <domain>
+  namecheap add <domain> <name> <A|AAAA|CNAME|TXT> <value> [ttl] [--replace]
+  namecheap remove <domain> <name>
+"""
+import os, re, sys, urllib.parse, urllib.request, xml.etree.ElementTree as ET
+
+def load_config():
+    env = {}
+    path = os.path.expanduser(os.environ.get("NAMECHEAP_ENV", "~/.config/namecheap/namecheap.env"))
+    if os.path.exists(path):
+        env = dict(re.findall(r"^([A-Z_]+)=(.*)$", open(path).read(), re.M))
+    key = os.environ.get("NAMECHEAP_API_KEY") or env.get("NAMECHEAP_API_KEY", "")
+    user = os.environ.get("NAMECHEAP_USERNAME") or env.get("NAMECHEAP_USERNAME", "")
+    if not key.strip() or not user.strip():
+        raise SystemExit(f"set NAMECHEAP_API_KEY and NAMECHEAP_USERNAME (environment or {path})")
+    return key.strip().strip('"'), user.strip().strip('"')
+
+if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+    print(__doc__); raise SystemExit(0)
+KEY, USER = load_config()
+# Namecheap only accepts calls from whitelisted IPs; this is the IP to whitelist.
+IP = os.environ.get("NAMECHEAP_CLIENT_IP") or urllib.request.urlopen("https://api.ipify.org", timeout=10).read().decode().strip()
+BACKUPS = os.path.expanduser(os.environ.get("NAMECHEAP_BACKUP_DIR", "~/.local/share/namecheap/backups"))
+NS = {"n": "http://api.namecheap.com/xml.response"}
+def call(command, **params):
+    q = {"ApiUser": USER, "ApiKey": KEY, "UserName": USER, "ClientIp": IP, "Command": command, **params}
+    body = urllib.request.urlopen("https://api.namecheap.com/xml.response?" + urllib.parse.urlencode(q), timeout=30).read()
+    root = ET.fromstring(body)
+    if root.get("Status") != "OK":
+        errs = [e.text for e in root.findall(".//n:Errors/n:Error", NS)]
+        raise SystemExit("Namecheap error: " + "; ".join(e or "" for e in errs).replace(KEY, "<key>"))
+    return root
+def get_hosts(domain):
+    sld, tld = domain.split(".", 1)
+    res = call("namecheap.domains.dns.getHosts", SLD=sld, TLD=tld).find(".//n:DomainDNSGetHostsResult", NS)
+    hosts = [{k: h.get(k) for k in ("Name", "Type", "Address", "MXPref", "TTL")} for h in res.findall("n:host", NS)]
+    return res.get("IsUsingOurDNS") == "true", hosts
+
+def backup(domain, hosts):
+    import json, time
+    os.makedirs(BACKUPS, exist_ok=True)
+    f = os.path.join(BACKUPS, f"{domain}-{time.strftime('%Y%m%d-%H%M%S')}.json")
+    json.dump(hosts, open(f, "w"), indent=1); return f
+
+def set_hosts(domain, hosts, dry=False):
+    """setHosts REPLACES every record. Only ever call with the full current list plus the change."""
+    sld, tld = domain.split(".", 1)
+    q = {"SLD": sld, "TLD": tld}
+    if any(h["Type"] == "MX" for h in hosts):
+        q["EmailType"] = "MX"   # keep custom MX mail routing
+    for i, h in enumerate(hosts, 1):
+        q[f"HostName{i}"], q[f"RecordType{i}"], q[f"Address{i}"], q[f"TTL{i}"] = h["Name"], h["Type"], h["Address"], h["TTL"] or "1800"
+        if h["Type"] == "MX": q[f"MXPref{i}"] = h["MXPref"] or "10"
+    if dry: return q
+    return call("namecheap.domains.dns.setHosts", **q)
+
+def key(h): return (h["Name"].lower(), h["Type"], h["Address"].rstrip(".").lower())
+
+def add_record(domain, name, rtype, address, ttl="1800", replace=False):
+    ours, before = get_hosts(domain)
+    if not ours: raise SystemExit("domain is not on Namecheap DNS; refusing")
+    clash = [h for h in before if h["Name"].lower() == name.lower()]
+    if clash and not replace:
+        raise SystemExit(f"'{name}' already has {len(clash)} record(s); refusing (pass --replace to change only that name)")
+    bf = backup(domain, before)
+    after = [h for h in before if not (replace and h["Name"].lower() == name.lower())]
+    after.append({"Name": name, "Type": rtype, "Address": address, "MXPref": None, "TTL": ttl})
+    set_hosts(domain, after)
+    _, check = get_hosts(domain)
+    want = {key(h) for h in after}; got = {key(h) for h in check}
+    if want != got:
+        set_hosts(domain, before)
+        raise SystemExit(f"verification failed; restored the backup ({bf})")
+    print(f"added {rtype} {name}.{domain} -> {address}; {len(before)} records before, {len(check)} after; backup {bf}")
+
+def remove_record(domain, name):
+    ours, before = get_hosts(domain)
+    if not ours: raise SystemExit("domain is not on Namecheap DNS; refusing")
+    gone = [h for h in before if h["Name"].lower() == name.lower()]
+    if not gone: raise SystemExit(f"no record named '{name}'")
+    bf = backup(domain, before)
+    after = [h for h in before if h["Name"].lower() != name.lower()]
+    set_hosts(domain, after)
+    _, check = get_hosts(domain)
+    if {key(h) for h in after} != {key(h) for h in check}:
+        set_hosts(domain, before); raise SystemExit(f"verification failed; restored the backup ({bf})")
+    print(f"removed {len(gone)} record(s) for {name}.{domain}; {len(before)} before, {len(check)} after; backup {bf}")
+
+if __name__ == "__main__":
+    cmd = sys.argv[1]
+    if cmd == "domains":
+        for d in call("namecheap.domains.getList", PageSize="100").findall(".//n:Domain", NS):
+            print(d.get("Name"), "expires", d.get("Expires"), "autorenew", d.get("AutoRenew"))
+    elif cmd == "hosts":
+        sld, tld = sys.argv[2].split(".", 1)
+        r = call("namecheap.domains.dns.getHosts", SLD=sld, TLD=tld)
+        res = r.find(".//n:DomainDNSGetHostsResult", NS)
+        print("using Namecheap DNS:", res.get("IsUsingOurDNS"))
+        for h in res.findall("n:host", NS):
+            print(h.get("Type"), h.get("Name"), h.get("Address"), "ttl", h.get("TTL"))
+    elif cmd == "add":
+        a = sys.argv[2:]; rep = "--replace" in a; a = [x for x in a if x != "--replace"]
+        add_record(a[0], a[1], a[2].upper(), a[3], a[4] if len(a) > 4 else "1800", rep)
+    elif cmd == "remove":
+        remove_record(sys.argv[2], sys.argv[3])
+    elif cmd == "backup":
+        print(backup(sys.argv[2], get_hosts(sys.argv[2])[1]))
+    elif cmd == "dryrun":
+        ours, h = get_hosts(sys.argv[2]); q = set_hosts(sys.argv[2], h, dry=True)
+        print("records", len(h), "| params", len([k for k in q if k.startswith("HostName")]), "| EmailType", q.get("EmailType"))
+    elif cmd == "ns":
+        sld, tld = sys.argv[2].split(".", 1)
+        r = call("namecheap.domains.dns.getList", SLD=sld, TLD=tld)
+        res = r.find(".//n:DomainDNSGetListResult", NS)
+        print("using Namecheap DNS:", res.get("IsUsingOurDNS"), "| nameservers:", [n.text for n in res.findall("n:Nameserver", NS)])
